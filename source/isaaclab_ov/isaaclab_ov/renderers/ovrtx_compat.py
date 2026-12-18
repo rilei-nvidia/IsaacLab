@@ -262,20 +262,25 @@ def ovrtx_1_0_renderer_config(cfg: OVRTXBackendCfg, active_cuda_gpus: str | None
 
     from ovrtx import GlobalConfig, RendererConfig, TextureStreamingMode, initialize, shutdown
 
+    from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, _ovstorage_stack
+
     native_cfg = RendererConfig(motion_bvh=cfg.motion_bvh, suppress_deprecation_warnings=True)
-    initialize(
-        GlobalConfig(
-            active_cuda_gpus=active_cuda_gpus,
-            log_file_path=cfg.log_file_path,
-            log_level=cfg.log_level,
-            read_gpu_transforms=cfg.read_gpu_transforms,
-            keep_system_alive=False,
-            texture_streaming_mode=TextureStreamingMode.SYNCHRONOUS,
-            enable_minimal=True,
-            enable_realtimepathtracing=not cfg._minimal_only,
-            enable_pathtracing=not cfg._minimal_only,
-        )
+    global_cfg = GlobalConfig(
+        active_cuda_gpus=active_cuda_gpus,
+        log_file_path=cfg.log_file_path,
+        log_level=cfg.log_level,
+        read_gpu_transforms=cfg.read_gpu_transforms,
+        keep_system_alive=False,
+        texture_streaming_mode=TextureStreamingMode.SYNCHRONOUS,
+        enable_minimal=True,
+        enable_realtimepathtracing=not cfg._minimal_only,
+        enable_pathtracing=not cfg._minimal_only,
     )
+    # OVRTX loads textures referenced by the exported stage after USD population.
+    # Reuse Isaac Lab's provider so these requests follow the selected asset region.
+    if hasattr(global_cfg, "storage_stack") and ISAAC_NUCLEUS_DIR.startswith(("https://", "http://", "omniverse://")):
+        global_cfg.storage_stack = _ovstorage_stack(ISAAC_NUCLEUS_DIR)
+    initialize(global_cfg)
     try:
         yield native_cfg
     finally:
