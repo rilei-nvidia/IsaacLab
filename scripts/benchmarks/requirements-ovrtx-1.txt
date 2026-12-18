@@ -1,0 +1,11 @@
+# Opt-in Newton rendering benchmark. Keep the public lock and OVPhysX on the 0.x stack.
+# In an isolated worktree, run the following from the Isaac Lab root.
+# uv sync --frozen --python 3.12 --extra test --no-install-package ovstage --no-install-package ovstorage
+# uv pip install --index-url "$OV_WHEEL_INDEX" -r scripts/benchmarks/requirements-ovrtx-1.txt
+# Use uv run --no-sync for this environment. A normal sync restores the public pins.
+ovrtx==1.0.0.1797525431
+ovstage==1.0.0.1797525431
+ovstage-usd==1.0.0.1797525431
+ovfoundation==1.0.0rc2
+ovstorage==0.5.0
+ovstorage-usd-resolver==0.2.0rc11

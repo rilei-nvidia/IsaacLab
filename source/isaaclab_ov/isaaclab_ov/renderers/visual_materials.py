@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import warp as wp
 
+from ..ovstage_compat import write_attribute, write_targets
 from .ovrtx_compat import requires_ovstage
 
 # These enums apply only to renderer-owned bindings. The attached OVStage uses queries.
@@ -70,7 +71,7 @@ class OVRTXVisualMaterialWriter:
         with contextlib.ExitStack() as resources:
             for channel, attribute_name, shader_paths, rows, dtype, shape in groups:
                 if renderer.backend.cfg.use_ovstage:
-                    address = resources.enter_context(renderer.scene.query(shader_paths))
+                    address = resources.enter_context(write_targets(renderer.scene, shader_paths))
                 else:
                     address = renderer.backend.renderer.bind_attribute(
                         prim_paths=shader_paths,
@@ -103,7 +104,8 @@ class OVRTXVisualMaterialWriter:
                 if channel not in channels:
                     continue
                 if renderer.backend.cfg.use_ovstage:
-                    operation = renderer.scene.stage.write_attribute(
+                    operation = write_attribute(
+                        renderer.scene.stage,
                         address,
                         attribute_name,
                         ordinal=renderer.scene.ordinal,

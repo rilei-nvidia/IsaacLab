@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING
 
 from packaging.version import InvalidVersion, Version
 
-from ..ovstage_compat import check_wheel_requirements, installed_version, require_1_0, usd_population
+from ..ovstage_compat import check_wheel_requirements, installed_version, require_1_0, usd_population, write_attribute
 
 if TYPE_CHECKING:
     import numpy as np
     import ovstage
     import warp as wp
-    from ovrtx import RendererConfig
+    from ovrtx import Renderer, RendererConfig, RenderProductSetOutputs
 
     from isaaclab.utils.warp import ProxyArray
 
@@ -66,6 +66,16 @@ def uses_ovrtx_08() -> bool:
 def requires_ovstage() -> bool:
     """Return whether OVRTX only renders from an attached OVStage."""
     return OVRTX_VERSION is not None and OVRTX_VERSION.major >= 1
+
+
+def step_attached(renderer: Renderer, products: set[str], delta_time: float, ordinal: int) -> RenderProductSetOutputs:
+    """Finish the attached stage's render before allowing writes at the next ordinal."""
+    result = renderer.step(render_products=products, delta_time=delta_time, ordinal=ordinal)
+    if hasattr(result, "wait"):
+        # The operation API separates execution diagnostics from fetching frame metadata.
+        result.wait()
+        return renderer.fetch_results(result)
+    return result
 
 
 class CameraPoseWriter:
@@ -218,8 +228,14 @@ class CameraPoseWriter:
                 return False
             if len(new_paths) != len(paths):
                 options.update(mask=mask, count=len(paths))
-        scene.stage.write_attribute(
-            data.camera_xform_binding, attribute, ordinal=scene.ordinal, tensors=tensors, is_array=False, **options
+        write_attribute(
+            scene.stage,
+            data.camera_xform_binding,
+            attribute,
+            ordinal=scene.ordinal,
+            tensors=tensors,
+            is_array=False,
+            **options,
         ).wait()
         if written is not None:
             written.update(new_paths)

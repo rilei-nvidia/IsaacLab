@@ -483,9 +483,15 @@ def _apply_ovstage_copies(
         xforms[:, 3, :3] = positions
         path_list = paths.create_path_list_from_strings(env_paths)
         try:
-            with stage.query_from_path_list(path_list) as query:
-                stage.write_attribute(
-                    query,
+            binding = (
+                stage.query_from_path_list(path_list)
+                if hasattr(stage, "write_attribute")
+                else contextlib.nullcontext(path_list)
+            )
+            with binding as targets:
+                _ovstage_compat.write_attribute(
+                    stage,
+                    targets,
                     "omni:xform",
                     ordinal=ordinal,
                     tensors=xform_tensor_from_numpy(xforms),

@@ -3467,6 +3467,7 @@ def test_pose_and_intrinsic_updates_target_the_given_camera(monkeypatch, stage_m
 def test_ovstage_camera_captures_share_a_prim():
     """Overlapping captures publish the latest shared pose and keep each unshared row."""
     import ovrtx
+    from isaaclab_ov.ovstage_compat import write_targets
     from isaaclab_ov.stage import OvstageBackend, OvstageBackendCfg
 
     from pxr import Usd, UsdGeom
@@ -3490,7 +3491,7 @@ def test_ovstage_camera_captures_share_a_prim():
             spec = SensorRenderSpec(_make_camera_cfg(["depth"]), "cuda:0", 2, tuple(camera_paths), 2)
             capture = OVRTXCameraRenderData(spec, f"Capture{index}", camera_paths, "all")
             captures.callback(capture.cleanup)
-            capture.camera_xform_binding = capture.resources.enter_context(scene.query(camera_paths))
+            capture.camera_xform_binding = capture.resources.enter_context(write_targets(scene, camera_paths))
             capture.camera_writes = _AsyncWriteBuffers([wp.empty(2, dtype=wp.mat44d, device=device)])
             captures.callback(writer.discard, capture)
             writer.initialize_binding(scene, capture, ["env_0", "env_0"])

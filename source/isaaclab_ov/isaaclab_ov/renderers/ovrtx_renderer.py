@@ -106,11 +106,12 @@ from isaaclab_ov.stage import (
     xform_tensor_from_warp,
 )
 
-from ..ovstage_compat import usd_population
+from ..ovstage_compat import usd_population, write_attribute, write_attributes, write_desc, write_targets
 from .ovrtx_compat import (
     CameraPoseWriter,
     ovrtx_1_0_renderer_config,
     requires_ovstage,
+    step_attached,
     uses_ovrtx_08,
     validate_ovrtx_installation,
     validate_ovrtx_stage_route,
@@ -121,7 +122,7 @@ if TYPE_CHECKING or not requires_ovstage():
     from ovrtx import AttributeFilterMode, BindingFlag, DataAccess, FilterKind, PrimMode
 
 if TYPE_CHECKING:
-    from ovrtx import AttributeBinding, FrameOutput, MappedRenderVar, Operation, PendingFetch, RenderVarOutput
+    from ovrtx import AttributeBinding, FrameOutput, MappedRenderVar, Operation, RenderVarOutput
 
     from isaaclab.renderers.base_renderer import VisualMaterialBatch
     from isaaclab.sensors import LidarData
@@ -387,7 +388,9 @@ class OVRTXBackend:
             redirect_shader_cache(native_cfg)
             if not cfg.log_to_terminal:
                 # OVRTX reads the terminal level once, when the first renderer of the process starts.
-                acquire_settings_applier(native_cfg)("--/log/outputStreamLevel=Fatal")
+                apply_setting = acquire_settings_applier(native_cfg)
+                if apply_setting is not None:
+                    apply_setting("--/log/outputStreamLevel=Fatal")
             self.renderer = Renderer(native_cfg)
             if uses_combined_config:
                 _started_native_cfg = native_cfg
@@ -395,7 +398,9 @@ class OVRTXBackend:
     def detach(self) -> None:
         """Release the borrowed stage before it is rebuilt or destroyed."""
         if self.attached:
-            self.renderer.detach_ovstage()
+            operation = self.renderer.detach_ovstage()
+            if operation is not None:
+                operation.wait()
             self.attached = False
 
     def close(self) -> None:
@@ -518,8 +523,8 @@ class OVRTXCameraRenderData:
         self.warp_buffers: dict[str, wp.array] = {}
         self.intrinsic_bindings: list[AttributeBinding] = []
         self.camera_writes = _AsyncWriteBuffers[wp.array]()
-        self.pending: tuple[Operation[PendingFetch[RenderProductSetOutputs]], dict | None] | None = None
-        self.ready: tuple[Operation[PendingFetch[RenderProductSetOutputs]], dict | None] | None = None
+        self.pending: tuple[Operation, dict | None] | None = None
+        self.ready: tuple[Operation, dict | None] | None = None
         self.capture: dict[str, ProxyArray] = {}
         # Per-output metadata collected during render() and copied into CameraData.info by read_output().
         # Populated for "semantic_segmentation" (with an "idToLabels" mapping) and
@@ -844,8 +849,9 @@ class OVRTXRenderer(BaseRenderer):
             if not paths:
                 continue
             if self.backend.cfg.use_ovstage:
-                with self.scene.query(paths) as query:
-                    self.scene.stage.write_attribute(
+                with write_targets(self.scene, paths) as query:
+                    write_attribute(
+                        self.scene.stage,
                         query, attribute_name, ordinal=self.scene.ordinal,
                         tensors=np.array(
                             [self.scene.paths.intern_token(token).raw_id for token in tokens], dtype=np.uint64
@@ -865,14 +871,17 @@ class OVRTXRenderer(BaseRenderer):
             # an OVStage), retaining GPU instance transforms for large articulated scenes.
             settings_path = str(stage.GetMetadata("renderSettingsPrimPath") or "/Render/IsaacLabSettings")
             cpu_cameras = np.array([False], dtype=np.bool_)
-            with self.scene.query([settings_path]) as query:
-                self.scene.stage.write_attribute(
+            with write_targets(self.scene, [settings_path]) as query:
+                write_attribute(
+                    self.scene.stage,
                     query, _GPU_CAMERA_TRANSFORMS_ATTRIBUTE, ordinal=self.scene.ordinal,
                     tensors=cpu_cameras, is_array=False,
                 ).wait()  # fmt: skip
             self.scene.commit()
             if not self.backend.attached:
-                self.backend.renderer.attach_ovstage(self.scene.stage)
+                operation = self.backend.renderer.attach_ovstage(self.scene.stage)
+                if operation is not None:
+                    operation.wait()
                 self.backend.attached = True
                 self.scene.resources.callback(self.backend.detach)
             self.scene.resources.callback(self._sim.render_context.reset_stage_prepare_flag)
@@ -904,8 +913,9 @@ class OVRTXRenderer(BaseRenderer):
             self._object_scales = wp.array(scales, dtype=wp.vec3f, device=self._device)
         reset_xforms = np.ones(len(object_paths), dtype=np.bool_)
         if self.backend.cfg.use_ovstage:
-            self._object_xform_binding = self._bindings.enter_context(self.scene.query(object_paths))
-            self.scene.stage.write_attribute(
+            self._object_xform_binding = self._bindings.enter_context(write_targets(self.scene, object_paths))
+            write_attribute(
+                self.scene.stage,
                 self._object_xform_binding,
                 "omni:resetXformStack",
                 ordinal=self.scene.ordinal,
@@ -936,15 +946,19 @@ class OVRTXRenderer(BaseRenderer):
         reset_xforms = np.ones(prim_count, dtype=np.bool_)
         identity_xforms = np.tile(np.eye(4, dtype=np.float64), (prim_count, 1, 1))
         if self.backend.cfg.use_ovstage:
-            self._geometry_points_binding = self._bindings.enter_context(self.scene.query(self._geometry_paths))
-            self.scene.stage.write_attribute(
+            self._geometry_points_binding = self._bindings.enter_context(
+                write_targets(self.scene, self._geometry_paths)
+            )
+            write_attribute(
+                self.scene.stage,
                 self._geometry_points_binding,
                 "omni:resetXformStack",
                 ordinal=self.scene.ordinal,
                 tensors=reset_xforms,
                 is_array=False,
             ).wait()
-            self.scene.stage.write_attribute(
+            write_attribute(
+                self.scene.stage,
                 self._geometry_points_binding,
                 "omni:xform",
                 ordinal=self.scene.ordinal,
@@ -1065,8 +1079,9 @@ class OVRTXRenderer(BaseRenderer):
 
                 for product in render_data.products:
                     targets = render_data.camera_targets(product)
-                    with self.scene.query([product.path]) as query:
-                        self.scene.stage.write_attribute(
+                    with write_targets(self.scene, [product.path]) as query:
+                        write_attribute(
+                            self.scene.stage,
                             query,
                             "camera",
                             ordinal=self.scene.ordinal,
@@ -1078,9 +1093,10 @@ class OVRTXRenderer(BaseRenderer):
                             semantic=ovstage.AttributeSemantic.RELATIONSHIP_PATH_ID,
                         ).wait()
 
-                render_data.xform_binding = render_data.resources.enter_context(self.scene.query(lidar_paths))
+                render_data.xform_binding = render_data.resources.enter_context(write_targets(self.scene, lidar_paths))
 
-                self.scene.stage.write_attribute(
+                write_attribute(
+                    self.scene.stage,
                     render_data.xform_binding,
                     "omni:resetXformStack",
                     ordinal=self.scene.ordinal,
@@ -1089,7 +1105,8 @@ class OVRTXRenderer(BaseRenderer):
                 ).wait()
 
                 if lidar_partitions:
-                    self.scene.stage.write_attribute(
+                    write_attribute(
+                        self.scene.stage,
                         render_data.xform_binding,
                         "omni:scenePartition",
                         ordinal=self.scene.ordinal,
@@ -1219,7 +1236,7 @@ class OVRTXRenderer(BaseRenderer):
                     logger.warning("Error draining material writes after a failed render: %s", exc, exc_info=True)
 
         if self.backend.cfg.use_ovstage:
-            result = self.backend.renderer.step(render_products=requested, delta_time=delta_time, ordinal=ordinal)
+            result = step_attached(self.backend.renderer, requested, delta_time, ordinal)
 
         self._publish_lidar_output(render_data, result, lidar_data, env_mask=env_mask)
 
@@ -1400,7 +1417,8 @@ class OVRTXRenderer(BaseRenderer):
             create_lidar_transforms_kernel, len(matrices), [positions, orientations, matrices], device=self._device
         )
         if self.backend.cfg.use_ovstage:
-            self.scene.stage.write_attribute(
+            write_attribute(
+                self.scene.stage,
                 binding,
                 "omni:xform",
                 ordinal=self.scene.ordinal,
@@ -1459,7 +1477,9 @@ class OVRTXRenderer(BaseRenderer):
         try:
             self._add_render_products(render_data, spec)
             if self.backend.cfg.use_ovstage:
-                render_data.camera_xform_binding = render_data.resources.enter_context(self.scene.query(camera_paths))
+                render_data.camera_xform_binding = render_data.resources.enter_context(
+                    write_targets(self.scene, camera_paths)
+                )
                 self._camera_poses.initialize_binding(self.scene, render_data, camera_partitions)
             else:
                 render_data.camera_xform_binding = self.backend.renderer.bind_attribute(
@@ -2074,7 +2094,8 @@ class OVRTXRenderer(BaseRenderer):
         if self.backend.cfg.use_ovstage:
             # The write waits for consumption; the producing CUDA stream orders access to the
             # borrowed buffer.
-            self.scene.stage.write_attribute(
+            write_attribute(
+                self.scene.stage,
                 binding,
                 "omni:xform",
                 ordinal=self.scene.ordinal,
@@ -2122,7 +2143,8 @@ class OVRTXRenderer(BaseRenderer):
         if self._geometry_timestamp == timestamp:
             return
         if self.backend.cfg.use_ovstage:
-            self.scene.stage.write_attribute(
+            write_attribute(
+                self.scene.stage,
                 binding,
                 "points",
                 ordinal=self.scene.ordinal,
@@ -2168,10 +2190,11 @@ class OVRTXRenderer(BaseRenderer):
             raise ExceptionGroup("OVRTX renders failed before calibration update", errors)
         stream = wp.get_stream(parameters.device).cuda_stream or 1
         if self.backend.cfg.use_ovstage:
-            self.scene.stage.write_attributes(
+            write_attributes(
+                self.scene.stage,
                 data.camera_xform_binding,
                 [
-                    ovstage.WriteDesc(attribute=name, tensors=parameters[row], is_array=False, cuda_stream=stream)
+                    write_desc(attribute=name, tensors=parameters[row], is_array=False, cuda_stream=stream)
                     for row, name in enumerate(_CAMERA_INTRINSIC_ATTRIBUTES)
                 ],
                 ordinal=self.scene.ordinal,
@@ -2316,15 +2339,22 @@ class OVRTXRenderer(BaseRenderer):
             stage, paths = self.scene.stage, self.scene.paths
             writes = []
             # The prims of the failed layout and their settings are sealed, because the failed step committed them.
-            everything = ovstage.OrdinalRange.latest(ovstage.ORDINAL_MAX)
+            legacy_read = hasattr(ovstage.OrdinalRange, "latest")
+            everything = (
+                ovstage.OrdinalRange.latest(ovstage.ORDINAL_MAX)
+                if legacy_read
+                else ovstage.OrdinalRange.snapshot(self.scene.ordinal - 1)
+            )
             with (
                 self.scene.query([source]) as query,
                 stage.read_attributes(query, [paths.intern_token("*")], everything) as read,
             ):
                 for group in read.groups():
-                    with group:
-                        for column in group.columns:
-                            if paths.token_to_string(column.attribute) in _PER_PRODUCT_ATTRIBUTES:
+                    # OVStage 1.0 releases all groups together when the read result closes.
+                    with group if legacy_read else contextlib.nullcontext():
+                        for column in group.columns if legacy_read else group.attributes:
+                            attribute = column.attribute if legacy_read else column.name
+                            if paths.token_to_string(attribute) in _PER_PRODUCT_ATTRIBUTES:
                                 continue
                             # Each host copy holds the data row of the source prim. DLPack keeps a half as float16.
                             row = column.data_row_index(0)
@@ -2335,8 +2365,8 @@ class OVRTXRenderer(BaseRenderer):
                             else:
                                 tensors = np.array(np.from_dlpack(column.dlpack(0))[row : row + 1])
                             writes.append(
-                                ovstage.WriteDesc(
-                                    column.attribute,
+                                write_desc(
+                                    attribute,
                                     tensors,
                                     column.is_array,
                                     index_map=[0] * len(targets),
@@ -2345,8 +2375,8 @@ class OVRTXRenderer(BaseRenderer):
                             )
             # A write that adds attributes can change the borrowed data of an open read, so write after the release.
             if writes:
-                with self.scene.query(targets) as query:
-                    stage.write_attributes(query, writes, ordinal=self.scene.ordinal).wait()
+                with write_targets(self.scene, targets) as query:
+                    write_attributes(stage, query, writes, ordinal=self.scene.ordinal).wait()
         else:
             renderer = self.backend.renderer
             render_products = renderer.query_prims(
@@ -2420,7 +2450,7 @@ class OVRTXRenderer(BaseRenderer):
         if self.backend.cfg.use_ovstage:
             # Stage writes and material reads finish before rendering. Consume only after advancing
             # the ordinal so a failed readback cannot leave later writes at the sealed floor.
-            result = self.backend.renderer.step(render_products=products, delta_time=delta_time, ordinal=ordinal)
+            result = step_attached(self.backend.renderer, products, delta_time, ordinal)
             self._process_render_products(render_data, result)
 
     def cleanup(self, render_data: str) -> None:
@@ -2466,8 +2496,9 @@ class OVRTXRenderer(BaseRenderer):
             population.apply_usd_changes(self.scene.stage, ordinal=self.scene.ordinal)
             # USD references drop external camera targets; author the relationship in Fabric.
             for product in render_data.products:
-                with self.scene.query([product.path]) as query:
-                    self.scene.stage.write_attribute(
+                with write_targets(self.scene, [product.path]) as query:
+                    write_attribute(
+                        self.scene.stage,
                         query,
                         "camera",
                         ordinal=self.scene.ordinal,
@@ -2646,7 +2677,7 @@ class OVRTXMesh:
                 reference = population.add_usd_reference_from_string(self.renderer.scene.stage, usd, self.path)
                 self._native_resources.callback(self.renderer._remove_usd_reference, reference)
                 population.apply_usd_changes(self.renderer.scene.stage, ordinal=self.renderer.scene.ordinal)
-                self.query = self._native_resources.enter_context(self.renderer.scene.query([self.path]))
+                self.query = self._native_resources.enter_context(write_targets(self.renderer.scene, [self.path]))
             else:
                 reference = self.renderer.backend.renderer.add_usd_reference_from_string(usd, self.path)
                 self._native_resources.callback(self.renderer.backend.renderer.remove_usd, reference)
@@ -2669,7 +2700,8 @@ class OVRTXMesh:
                     values = ovstage.make_dltensor(
                         values, dtype=ovstage.DLDataType(code=ovstage.DLDataTypeCode.kDLFloat, bits=32, lanes=2)
                     )
-                self.renderer.scene.stage.write_attribute(
+                write_attribute(
+                    self.renderer.scene.stage,
                     self.query,
                     name,
                     ordinal=self.renderer.scene.ordinal,
@@ -2684,7 +2716,8 @@ class OVRTXMesh:
                 )
         token = "invisible" if hidden or not len(points) else "inherited"
         if self.renderer.backend.cfg.use_ovstage:
-            self.renderer.scene.stage.write_attribute(
+            write_attribute(
+                self.renderer.scene.stage,
                 self.query,
                 "visibility",
                 ordinal=self.renderer.scene.ordinal,
@@ -2788,8 +2821,8 @@ class OVRTXMarkers:
                         reference = population.add_usd_reference_from_string(renderer.scene.stage, usd, self._path)
                         self._resources.callback(renderer._remove_usd_reference, reference)
                         population.apply_usd_changes(renderer.scene.stage, ordinal=renderer.scene.ordinal)
-                        self._root_query = self._resources.enter_context(renderer.scene.query([self._path]))
-                        self._query = self._resources.enter_context(renderer.scene.query(paths))
+                        self._root_query = self._resources.enter_context(write_targets(renderer.scene, [self._path]))
+                        self._query = self._resources.enter_context(write_targets(renderer.scene, paths))
                     else:
                         reference = renderer.backend.renderer.add_usd_reference_from_string(usd, self._path)
                         self._resources.callback(renderer.backend.renderer.remove_usd, reference)
@@ -2803,7 +2836,8 @@ class OVRTXMarkers:
             return
         if visible != self._visible:
             if renderer.backend.cfg.use_ovstage:
-                renderer.scene.stage.write_attribute(
+                write_attribute(
+                    renderer.scene.stage,
                     self._root_query,
                     "visibility",
                     ordinal=renderer.scene.ordinal,
@@ -2832,7 +2866,8 @@ class OVRTXMarkers:
             stream=stream,
         )
         if renderer.backend.cfg.use_ovstage:
-            renderer.scene.stage.write_attribute(
+            write_attribute(
+                renderer.scene.stage,
                 self._query,
                 "omni:xform",
                 ordinal=renderer.scene.ordinal,
@@ -2864,7 +2899,7 @@ class _AsyncWriteBuffers(Generic[_BufferT]):
     """Retain GPU buffers until native writes finish; reuse them in submission order."""
 
     def __init__(self, buffers: Iterable[_BufferT] = ()):
-        self._writes: deque[tuple[_BufferT, Operation[bool] | None, wp.Stream | None]] = deque(
+        self._writes: deque[tuple[_BufferT, Operation | None, wp.Stream | None]] = deque(
             (buffer, None, None) for buffer in buffers
         )
 
@@ -2877,9 +2912,7 @@ class _AsyncWriteBuffers(Generic[_BufferT]):
                 stream.wait_stream(producer)
         return buffer
 
-    def submit(
-        self, binding: AttributeBinding, values: wp.array | list[wp.array], stream: wp.Stream
-    ) -> Operation[bool]:
+    def submit(self, binding: AttributeBinding, values: wp.array | list[wp.array], stream: wp.Stream) -> Operation:
         """Submit a write and retain its inputs; a failed submission does not advance the buffers."""
         operation = binding.write_async(values, data_access=DataAccess.ASYNC, cuda_stream=stream.cuda_stream or 1)
         self._writes[0] = (self._writes[0][0], operation, stream)

@@ -3,17 +3,26 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Adapt the installed OVStage USD population API to the pinned call signatures."""
+"""Adapt OVStage writes and USD population to the installed SDK."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from dataclasses import replace
 from functools import cache
 from importlib import metadata
 from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+
+if TYPE_CHECKING:
+    import ovstage
+
+    from .stage import OvstageBackend
 
 
 def installed_version(package: str) -> Version | None:
@@ -57,6 +66,81 @@ def require_legacy_ovstage_for_ovphysx() -> None:
             f"OVPhysX is unsupported with ovstage {version}. "
             "Use Newton with the OV 1.0 wheels, or run OVPhysX in the pinned Isaac Lab environment."
         )
+
+
+def write_targets(
+    scene: OvstageBackend, paths: Sequence[str]
+) -> AbstractContextManager[ovstage.Query | ovstage.PrimPathList]:
+    """Retain an ordered write binding until the caller releases it."""
+    if hasattr(scene.stage, "write_attribute"):
+        return scene.query(paths)
+    # OVStage 1.0 writes use the path list directly. Only reads still require a query.
+    return scene.paths.create_path_list_from_strings(paths)
+
+
+class _CompletedWrite:
+    """A synchronous batch has already finished consuming the caller's buffers."""
+
+    def wait(self) -> None:
+        """Match the completion interface used by queued writes."""
+
+
+_COMPLETED_WRITE = _CompletedWrite()
+
+
+def write_desc(
+    attribute: str | ovstage.Token,
+    tensors: Any,
+    is_array: bool,
+    *,
+    cuda_stream: int | None = None,
+    cuda_event: int | None = None,
+    **kwargs,
+) -> ovstage.WriteDesc | ovstage.WriteItem:
+    """Describe a payload and its producer dependency independently of its target paths."""
+    import ovstage
+
+    if hasattr(ovstage, "WriteDesc"):
+        return ovstage.WriteDesc(attribute, tensors, is_array, cuda_stream=cuda_stream, cuda_event=cuda_event, **kwargs)
+    sync = None
+    if cuda_stream or cuda_event:
+        sync = ovstage.CudaSync(stream=cuda_stream or 0, wait_event=cuda_event or 0)
+    return ovstage.WriteItem(attribute, tensors, is_array, access_sync=sync, **kwargs)
+
+
+def write_attribute(
+    stage: ovstage.Stage,
+    targets: ovstage.Query | ovstage.PrimPathList,
+    attribute: str | ovstage.Token,
+    *,
+    ordinal: int,
+    tensors: Any,
+    is_array: bool,
+    **kwargs,
+) -> ovstage.Operation | _CompletedWrite:
+    """Submit one write, preserving the producer stream and borrowed input lifetime."""
+    if hasattr(stage, "write_attribute"):
+        return stage.write_attribute(targets, attribute, ordinal=ordinal, tensors=tensors, is_array=is_array, **kwargs)
+
+    item = write_desc(attribute, tensors, is_array, targets=targets, **kwargs)
+    # Without a done_event the SDK releases all borrowed sources before returning.
+    stage.write_attributes([item], ordinal=ordinal)
+    return _COMPLETED_WRITE
+
+
+def write_attributes(
+    stage: ovstage.Stage,
+    targets: ovstage.Query | ovstage.PrimPathList,
+    writes: Sequence[ovstage.WriteDesc | ovstage.WriteItem],
+    *,
+    ordinal: int,
+) -> ovstage.Operation | _CompletedWrite:
+    """Write several payloads to the same ordered targets at a single ordinal."""
+    if hasattr(stage, "write_attribute"):
+        return stage.write_attributes(targets, writes, ordinal=ordinal)
+
+    stage.write_attributes([replace(item, targets=targets) for item in writes], ordinal=ordinal)
+    return _COMPLETED_WRITE
 
 
 def rendering_domain() -> int:
